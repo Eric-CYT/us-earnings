@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+"""從 SEC EDGAR 抓取追蹤清單內公司的財報，整理成網頁使用的 JSON。
+
+只用 Python 標準函式庫，不需安裝套件。
+環境變數：
+  SEC_CONTACT        SEC 要求程式表明聯絡方式（email）。GitHub Actions 會自動帶入。
+  ALPHAVANTAGE_KEY   選填。有的話，日曆會改用 Alpha Vantage 的預定公布日。
+"""
+import csv
+import gzip
+import io
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent.parent
+WATCHLIST = ROOT / "config" / "watchlist.txt"
+OUT = ROOT / "site" / "data"
+
+# ---------- 財報項目對應的 XBRL 標籤（依優先順序） ----------
+FLOWS = {
+    "rev": ["Revenues", "RevenuesNetOfInterestExpense",
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "RevenueFromContractWithCustomerIncludingAssessedTax",
+            "SalesRevenueNet", "SalesRevenueGoodsNet", "Revenue",
+            "RevenueFromContractsWithCustomers"],
+    "cogs": ["CostOfRevenue", "CostOfGoodsAndServicesSold", "CostOfGoodsSold", "CostOfSales"],
+    "gp": ["GrossProfit"],
+    "op": ["OperatingIncomeLoss", "ProfitLossFromOperatingActivities"],
+    "ni": ["NetIncomeLoss", "ProfitLossAttributableToOwnersOfParent", "ProfitLoss",
+           "NetIncomeLossAvailableToCommonStockholdersBasic"],
+    "rd": ["ResearchAndDevelopmentExpense",
+           "ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost"],
+    "cfo": ["NetCashProvidedByUsedInOperatingActivities",
+            "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
+            "CashFlowsFromUsedInOperatingActivities"],
+    "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+              "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
+}
+EPS = ["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted",
+       "DilutedEarningsLossPerShare", "EarningsPerShareBasic", "BasicEarningsLossPerShare"]
+SHARES = ["WeightedAverageNumberOfDilutedSharesOutstanding", "AdjustedWeightedAverageShares"]
+INSTANTS = {
+    "assets": ["Assets"],
+    "liab": ["Liabilities"],
+    "liabeq": ["LiabilitiesAndStockholdersEquity", "EquityAndLiabilities"],
+    "equity": ["StockholdersEquity", "EquityAttributableToOwnersOfParent",
+               "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "Equity"],
+    "totaleq": ["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+                "Equity", "StockholdersEquity"],
+    "cash": ["CashAndCashEquivalentsAtCarryingValue", "CashAndCashEquivalents",
+             "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+             "CashAndDueFromBanks"],
+}
+SPLIT_RATIOS = [1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50]
+SPLIT_RATIOS += [1 / r for r in SPLIT_RATIOS]
+
+ANNUAL_FORMS = {"10-K", "10-KT", "20-F", "40-F"}
+PERIODIC_FORMS = ANNUAL_FORMS | {"10-Q", "10-QT"}
+SHOW_FORMS = PERIODIC_FORMS | {"8-K", "6-K"}
+SHOW_FORMS |= {f + "/A" for f in SHOW_FORMS}
+
+SIC_ZH = [
+    (1300, 1399, "能源"), (2000, 2099, "食品飲料"), (2100, 2199, "菸草"),
+    (2833, 2836, "製藥"), (2840, 2844, "日用品"), (2911, 2911, "能源"),
+    (3570, 3579, "電腦硬體"), (3663, 3669, "通訊設備"), (3674, 3674, "半導體"),
+    (3711, 3716, "汽車"), (3720, 3769, "航太"), (3840, 3851, "醫療器材"),
+    (4510, 4513, "航空運輸"), (4810, 4899, "電信與媒體"), (4900, 4991, "公用事業"),
+    (5200, 5999, "零售與電商"), (6020, 6199, "金融"), (6200, 6299, "證券與資產管理"),
+    (6300, 6411, "保險"), (6798, 6798, "不動產投資信託"), (7370, 7374, "軟體與網路服務"),
+    (8000, 8099, "醫療服務"),
+]
+
+
+def d(s):
+    return date.fromisoformat(s)
+
+
+def norm(t):
+    return re.sub(r"[./\s]+", "-", t.strip().upper())
+
+
+# ---------- 網路 ----------
+class Http:
+    def __init__(self, contact):
+        self.ua = f"us-earnings-tracker {contact}"
+        self.last = 0.0
+
+    def get(self, url, sec=True):
+        host = urllib.parse.urlsplit(url).hostname
+        for attempt in range(4):
+            # SEC 上限為每秒 10 次，這裡保守控制在每秒約 5 次
+            time.sleep(max(0, 0.2 - (time.monotonic() - self.last)))
+            self.last = time.monotonic()
+            req = urllib.request.Request(url, headers={
+                "User-Agent": self.ua if sec else "Mozilla/5.0",
+                "Accept-Encoding": "gzip"})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    raw = r.read()
+                    if r.headers.get("Content-Encoding") == "gzip":
+                        raw = gzip.decompress(raw)
+                    return raw.decode("utf-8")
+            except urllib.error.HTTPError as e:
+                if e.code == 404:
+                    raise
+                if e.code not in (403, 429, 500, 502, 503, 504) or attempt == 3:
+                    raise RuntimeError(f"{host} 回應 HTTP {e.code}") from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if attempt == 3:
+                    # 不印出完整網址，避免洩漏 API key
+                    raise RuntimeError(f"無法連線到 {host}") from None
+            time.sleep(2 ** (attempt + 1))
+
+    def json(self, url):
+        return json.loads(self.get(url))
+
+
+# ---------- 清單 ----------
+def read_watchlist(text):
+    seen, out = set(), []
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.split("#", 1)[0].strip().replace("｜", "|")
+        if not line:
+            continue
+        p = [x.strip() for x in line.split("|")] + ["", ""]
+        for t in re.split(r"[,，、\s]+", p[0]):
+            t = norm(t)
+            if t and t not in seen:
+                seen.add(t)
+                out.append({"ticker": t, "zh": p[1], "industry": p[2]})
+    return out
+
+
+# ---------- XBRL 整理 ----------
+def rows_for(facts, tag, per_share=False, shares=False, currency=None):
+    for tax in ("us-gaap", "ifrs-full"):
+        units = facts.get(tax, {}).get(tag, {}).get("units")
+        if not units:
+            continue
+        if shares:
+            return units.get("shares", [])
+        suffix = "/shares" if per_share else ""
+        if currency and currency + suffix in units:
+            return units[currency + suffix]
+    return []
+
+
+def pick_currency(facts):
+    """選最近仍在使用的申報幣別；同時有美元時優先美元。"""
+    best = {}
+    for tax in ("us-gaap", "ifrs-full"):
+        for tag in FLOWS["rev"] + FLOWS["ni"] + ["Assets"]:
+            for u, rows in facts.get(tax, {}).get(tag, {}).get("units", {}).items():
+                if re.fullmatch(r"[A-Z]{3}", u) and rows:
+                    best[u] = max(best.get(u, ""), max(r["end"] for r in rows))
+    if not best:
+        return "USD"
+    newest = max(best.values())
+    if "USD" in best and (d(newest) - d(best["USD"])).days < 200:
+        return "USD"
+    return max(best, key=best.get)
+
+
+def find_splits(share_rows):
+    """同一期間的加權股數前後兩次申報差了整數倍，代表中間發生股票分割。
+    回傳 [(生效後首次申報日, 倍數)]。"""
+    by = {}
+    for r in share_rows:
+        if r.get("start") and r["val"]:
+            by.setdefault((r["start"], r["end"]), []).append((r["filed"], r["val"]))
+    hits = []
+    for lst in by.values():
+        lst.sort()
+        for (f1, v1), (f2, v2) in zip(lst, lst[1:]):
+            if f1 == f2 or v1 <= 0 or v2 <= 0:
+                continue
+            q = v2 / v1
+            for ratio in SPLIT_RATIOS:
+                if abs(q / ratio - 1) < 0.02:
+                    hits.append([f1, f2, ratio])
+                    break
+    merged = []
+    for lo, hi, ratio in sorted(hits, key=lambda x: x[1]):
+        for m in merged:
+            if m[2] == ratio and max(m[0], lo) < min(m[1], hi):
+                m[0], m[1] = max(m[0], lo), min(m[1], hi)
+                break
+        else:
+            merged.append([lo, hi, ratio])
+    return [(hi, ratio) for _, hi, ratio in merged]
+
+
+def split_factor(filed, splits):
+    f = 1.0
+    for hi, ratio in splits:
+        if filed < hi:
+            f *= ratio
+    return f
+
+
+def latest_flow(rows, adjust=None):
+    out = {}
+    for r in sorted(rows, key=lambda r: r["filed"]):
+        if r.get("start"):
+            v = r["val"]
+            out[(r["start"], r["end"])] = adjust(v, r["filed"]) if adjust else v
+    return out
+
+
+def to_periods(flow):
+    """把 {(起,迄): 值} 拆成單季與全年。
+    10-K 沒有單獨的第四季、現金流量表只有累計數，所以用累計數相減求單季。"""
+    q, a, derived = {}, {}, set()
+    items = [(d(s), d(e), v) for (s, e), v in flow.items()]
+    for s, e, v in items:
+        n = (e - s).days + 1
+        if 80 <= n <= 101:
+            q[e] = v
+        elif 350 <= n <= 380:
+            a[e] = v
+    for s, e, v in items:
+        if (e - s).days + 1 <= 101 or (e - s).days > 380 or e in q:
+            continue
+        for s2, e2, v2 in items:
+            if abs((s2 - s).days) <= 4 and 80 <= (e - e2).days <= 101:
+                q[e] = v - v2
+                derived.add(e)
+                break
+    return q, a, derived
+
+
+def fill_q4(q, a):
+    """有些公司（如摩根大通）年報與季報用不同標籤，無法用累計數相減，
+    改用「全年 − 前三季」。結果與前三季差距過大時視為口徑不同，不採用。"""
+    for e, total in a.items():
+        if near(q, e) is not None:
+            continue
+        prev = [v for k, v in q.items() if 60 < (e - k).days < 300]
+        if len(prev) == 3:
+            v, avg = total - sum(prev), sum(prev) / 3
+            if avg > 0 and 0.4 * avg <= v <= 2.5 * avg:
+                q[e] = v
+
+
+def near(dct, end, tol=6):
+    if end in dct:
+        return dct[end]
+    c = [k for k in dct if abs((k - end).days) <= tol]
+    return dct[min(c, key=lambda k: abs((k - end).days))] if c else None
+
+
+def calendar_quarter(end):
+    m = end - timedelta(days=45)
+    return f"{m.year}Q{(m.month - 1) // 3 + 1}"
+
+
+def fiscal_labels(facts, currency):
+    """用最早申報該期間的文件決定財年與季別。"""
+    first = {}
+    for tag in FLOWS["ni"] + FLOWS["rev"] + FLOWS["cfo"]:
+        for r in rows_for(facts, tag, currency=currency):
+            if not r.get("start") or not r.get("fy") or r.get("form", "").split("/")[0] not in PERIODIC_FORMS:
+                continue
+            e = d(r["end"])
+            if (d(r["filed"]) - e).days > 200:
+                continue
+            if e not in first or r["filed"] < first[e][0]:
+                first[e] = (r["filed"], r["fy"], r.get("fp"))
+    return {e: (fy, fp) for e, (_, fy, fp) in first.items()}
+
+
+def build_financials(facts):
+    cur = pick_currency(facts)
+    fq, fa = {}, {}
+    for key, tags in FLOWS.items():
+        fq[key], fa[key] = {}, {}
+        for tag in tags:
+            q, a, _ = to_periods(latest_flow(rows_for(facts, tag, currency=cur)))
+            for src, dst in ((q, fq[key]), (a, fa[key])):
+                for e, v in src.items():
+                    if near(dst, e) is None:
+                        dst[e] = v
+        fill_q4(fq[key], fa[key])
+
+    share_rows = [r for t in SHARES for r in rows_for(facts, t, shares=True)]
+    splits = find_splits(share_rows)
+    fq["eps"], fa["eps"], eps_derived = {}, {}, set()
+    for tag in EPS:
+        rows = rows_for(facts, tag, per_share=True, currency=cur)
+        q, a, der = to_periods(latest_flow(rows, lambda v, f: v / split_factor(f, splits)))
+        for e, v in q.items():
+            if near(fq["eps"], e) is None:
+                fq["eps"][e] = v
+                if e in der:
+                    eps_derived.add(e)
+        for e, v in a.items():
+            if near(fa["eps"], e) is None:
+                fa["eps"][e] = v
+
+    inst = {}
+    for key, tags in INSTANTS.items():
+        inst[key] = {}
+        for tag in tags:
+            tmp = {}
+            for r in sorted(rows_for(facts, tag, currency=cur), key=lambda r: r["filed"]):
+                if not r.get("start"):
+                    tmp[d(r["end"])] = r["val"]
+            for e, v in tmp.items():
+                inst[key].setdefault(e, v)
+
+    labels = fiscal_labels(facts, cur)
+
+    def assemble(src, annual):
+        ends = []
+        for e in sorted(set(src["rev"]) | set(src["ni"])):
+            if not ends or (e - ends[-1]).days > 6:
+                ends.append(e)
+        out = []
+        for e in ends:
+            g = {k: near(v, e) for k, v in src.items()}
+            b = {k: near(v, e) for k, v in inst.items()}
+            if g["gp"] is None and g["rev"] is not None and g["cogs"] is not None:
+                g["gp"] = g["rev"] - g["cogs"]
+            if b["liab"] is None and b["liabeq"] is not None and b["totaleq"] is not None:
+                b["liab"] = b["liabeq"] - b["totaleq"]
+            fcf = g["cfo"] - g["capex"] if g["cfo"] is not None and g["capex"] is not None else None
+            lab = near(labels, e)
+            if annual:
+                label = f"FY{lab[0]}" if lab else f"{e.year}/{e.month:02d} 止"
+            elif lab and lab[1]:
+                label = f"FY{lab[0]} " + ("Q4" if lab[1] == "FY" else lab[1])
+            else:
+                label = f"{e.year}/{e.month:02d} 止"
+            row = {"end": e.isoformat(), "label": label,
+                   "cal": str((e - timedelta(days=182)).year) if annual else calendar_quarter(e)}
+            for k in ("rev", "gp", "op", "ni", "rd", "cfo", "capex"):
+                row[k] = g[k]
+            row["fcf"] = fcf
+            row["eps"] = round(g["eps"], 2) if g["eps"] is not None else None
+            if not annual and any(abs((x - e).days) <= 6 for x in eps_derived):
+                row["epsCalc"] = True
+            for k in ("assets", "liab", "equity", "cash"):
+                row[k] = b[k]
+            out.append(row)
+        return out
+
+    return {"currency": cur, "quarters": assemble(fq, False)[-40:], "annual": assemble(fa, True)[-15:]}
+
+
+# ---------- 申報文件與公布日 ----------
+def filing_rows(block):
+    keys = ("accessionNumber", "filingDate", "reportDate", "form", "items", "primaryDocument")
+    n = len(block.get("accessionNumber", []))
+    cols = [block.get(k) or [""] * n for k in keys]
+    return [dict(zip(keys, r)) for r in zip(*cols)]
+
+
+def collect_filings(sub, http=None):
+    rows = filing_rows(sub["filings"]["recent"])
+    # 大型銀行的文件太多，「最近」只涵蓋約一年，需要再往前翻
+    for extra in (sub["filings"].get("files") or [])[:3]:
+        if sum(r["form"] in PERIODIC_FORMS for r in rows) >= 6 or http is None:
+            break
+        rows += filing_rows(http.json("https://data.sec.gov/submissions/" + extra["name"]))
+    return [r for r in rows if r["form"] in SHOW_FORMS]
+
+
+def doc_url(cik, r):
+    acc = r["accessionNumber"].replace("-", "")
+    return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{r['primaryDocument']}"
+
+
+def is_release(r):
+    return r["form"] == "8-K" and "2.02" in [x.strip() for x in r["items"].split(",")]
+
+
+def announcements(filings, cik):
+    """每期財報的實際公布日：優先用 8-K 第 2.02 項（公布業績），沒有才用財報提交日。"""
+    rel = sorted((r for r in filings if is_release(r)), key=lambda r: r["filingDate"])
+    out, seen = [], set()
+    for f in sorted((f for f in filings if f["form"] in PERIODIC_FORMS and f["reportDate"]),
+                    key=lambda f: f["filingDate"]):
+        if f["reportDate"] in seen:
+            continue
+        seen.add(f["reportDate"])
+        limit = (d(f["filingDate"]) + timedelta(days=1)).isoformat()
+        c = [r for r in rel if f["reportDate"] < r["filingDate"] <= limit]
+        src = c[-1] if c else f
+        out.append({"end": f["reportDate"], "date": src["filingDate"], "url": doc_url(cik, src),
+                    "annual": f["form"] in ANNUAL_FORMS})
+    return sorted(out, key=lambda x: x["end"])
+
+
+def estimate_next(ann, filings, cik, today):
+    """用去年同期公布日 + 52 週推估下次公布日。回傳 (含已公布未交 10-Q 的清單, 下次)。"""
+    ann = list(ann)
+    if not ann:
+        return ann, None
+    annual_only = all(a["annual"] for a in ann)
+    rel = sorted((r for r in filings if is_release(r)), key=lambda r: r["filingDate"])
+    for _ in range(2):
+        last = ann[-1]
+        e0, a0 = d(last["end"]), d(last["date"])
+        step = 365 if annual_only else 91
+        prior = [a for a in ann if abs((e0 - d(a["end"])).days - (365 - step)) <= 12] if not annual_only else [last]
+        if prior:
+            est, end = d(prior[-1]["date"]) + timedelta(days=364), d(prior[-1]["end"]) + timedelta(days=365)
+        else:
+            end = e0 + timedelta(days=step)
+            est = end + (a0 - e0)
+        done = [r for r in rel if d(r["filingDate"]) > a0 + timedelta(days=20)
+                and d(r["filingDate"]) > end and abs((d(r["filingDate"]) - est).days) <= 12]
+        if not done:
+            break
+        ann.append({"end": end.isoformat(), "date": done[-1]["filingDate"],
+                    "url": doc_url(cik, done[-1]), "annual": False, "pending": True})
+    # 太久沒交財報（下市、停止申報）就不再推估
+    if (today - est).days > 120:
+        return ann, None
+    return ann, {"date": est.isoformat(), "kind": "estimated", "period": end.isoformat()[:7],
+                 "overdue": est < today}
+
+
+def parse_av_calendar(text, today):
+    out = {}
+    if not text.lstrip("\ufeff").lower().startswith("symbol"):
+        raise RuntimeError("Alpha Vantage 沒有回傳日曆，請檢查 API key 或稍後再試")
+    for r in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
+        t, dt = norm(r["symbol"]), r["reportDate"]
+        if dt >= today.isoformat() and (t not in out or dt < out[t]["date"]):
+            try:
+                est = float(r.get("estimate") or "")
+            except ValueError:
+                est = None
+            out[t] = {"date": dt, "kind": "scheduled",
+                      "period": (r.get("fiscalDateEnding") or "")[:7], "epsEst": est}
+    return out
+
+
+def industry_name(sic, desc):
+    try:
+        n = int(sic)
+    except (TypeError, ValueError):
+        return "未分類"
+    return next((z for lo, hi, z in SIC_ZH if lo <= n <= hi), (desc or "未分類").strip())
+
+
+# ---------- 主流程 ----------
+def build_company(w, cik, http, today):
+    c10 = f"{cik:010d}"
+    sub = http.json(f"https://data.sec.gov/submissions/CIK{c10}.json")
+    note = None
+    try:
+        facts = http.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{c10}.json").get("facts", {})
+    except urllib.error.HTTPError:
+        facts, note = {}, "SEC 尚無這家公司的結構化財務數據，只列出申報文件。"
+    fin = build_financials(facts)
+    filings = collect_filings(sub, http)
+    ann, nxt = estimate_next(announcements(filings, cik), filings, cik, today)
+    filings.sort(key=lambda r: r["filingDate"], reverse=True)
+    name = sub.get("name", w["ticker"])
+    return {
+        "ticker": w["ticker"], "zh": w["zh"], "name": name, "cik": cik,
+        "industry": w["industry"] or industry_name(sub.get("sic"), sub.get("sicDescription")),
+        "currency": fin["currency"], "note": note, "next": nxt,
+        "past": ann[-12:], "quarters": fin["quarters"], "annual": fin["annual"],
+        "filings": [{"form": r["form"], "date": r["filingDate"], "period": r["reportDate"],
+                     "items": r["items"], "url": doc_url(cik, r)} for r in filings[:120]],
+        "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def write_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(path)
+
+
+def main(http=None, watch_path=WATCHLIST, out=OUT, today=None):
+    today = today or datetime.now(ZoneInfo("America/New_York")).date()
+    http = http or Http(os.environ.get("SEC_CONTACT") or "anonymous@example.com")
+    watch = read_watchlist(watch_path.read_text(encoding="utf-8"))
+    if not watch:
+        print("::error::追蹤清單是空的，請在 config/watchlist.txt 加入股票代號")
+        return 1
+    tick = http.json("https://www.sec.gov/files/company_tickers.json")
+    ciks = {norm(v["ticker"]): int(v["cik_str"]) for v in tick.values()}
+
+    av, warnings = {}, []
+    key = os.environ.get("ALPHAVANTAGE_KEY", "").strip()
+    if key:
+        try:
+            q = urllib.parse.urlencode({"function": "EARNINGS_CALENDAR", "horizon": "3month", "apikey": key})
+            av = parse_av_calendar(http.get("https://www.alphavantage.co/query?" + q, sec=False), today)
+        except Exception as e:  # 日曆是附加功能，失敗時退回推估
+            warnings.append(f"預定公布日暫時抓不到，日曆改用推估日期。（{e}）")
+
+    companies, ok = [], 0
+    for w in watch:
+        t = w["ticker"]
+        path = out / "company" / f"{t}.json"
+        if t not in ciks:
+            warnings.append(f"SEC 找不到代號 {t}，請檢查 config/watchlist.txt 的拼法。")
+            continue
+        try:
+            c = build_company(w, ciks[t], http, today)
+            ok += 1
+            print(f"{t}: {len(c['quarters'])} 季, {len(c['annual'])} 年, {len(c['filings'])} 份文件")
+        except Exception as e:
+            print(f"::warning::{t} 更新失敗：{type(e).__name__} {e}")
+            if not path.exists():
+                warnings.append(f"{t} 這次抓取失敗，下次更新會再試。")
+                continue
+            c = json.loads(path.read_text(encoding="utf-8"))
+            c["zh"], c["industry"] = w["zh"], w["industry"] or c["industry"]
+            warnings.append(f"{t} 這次抓取失敗，顯示的是 {c['updated'][:10]} 的資料。")
+        if t in av:
+            c["next"] = av[t]
+        write_json(path, c)
+        companies.append({**{k: v for k, v in c.items() if k != "filings"},
+                          "quarters": c["quarters"][-24:], "annual": c["annual"][-10:]})
+    if not ok:
+        print("::error::所有公司都抓取失敗，保留原本的資料。請稍後重新執行。")
+        return 1
+    keep = {w["ticker"] for w in watch}
+    for p in (out / "company").glob("*.json"):
+        if p.stem not in keep:
+            p.unlink()
+    for m in warnings:
+        print("::warning::" + m)
+    write_json(out / "index.json", {
+        "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "repo": os.environ.get("GITHUB_REPOSITORY", ""),
+        "branch": os.environ.get("GITHUB_REF_NAME", "main"),
+        "scheduled": bool(av), "warnings": warnings, "companies": companies})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
