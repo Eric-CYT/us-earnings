@@ -1,0 +1,51 @@
+name: 更新財報並發布網站
+
+on:
+  workflow_dispatch:          # 可在 Actions 頁面手動執行
+  push:
+    branches: [main]          # 修改追蹤清單或網頁後自動執行
+  schedule:
+    - cron: "17 13 * * 1-5"   # 台灣時間週一至週五 21:17（美股盤前公布後）
+    - cron: "43 22 * * 1-5"   # 台灣時間週二至週六 06:43（美股盤後公布後）
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: update-site
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: 測試計算邏輯
+        run: python -m unittest discover -s tests
+      - name: 從 SEC 抓取財報
+        env:
+          SEC_CONTACT: ${{ vars.SEC_CONTACT || format('{0}@users.noreply.github.com', github.repository_owner) }}
+          ALPHAVANTAGE_KEY: ${{ secrets.ALPHAVANTAGE_KEY }}
+        run: python scripts/update.py
+      - name: 儲存資料
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/data
+          git diff --cached --quiet || git commit -m "更新財報資料"
+          git pull --rebase
+          git push
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5
