@@ -14,7 +14,6 @@ SPCX  | SpaceX | 航太
 AVGO  | 博通 | 半導體
 META  | Meta | 科技平台
 TSLA  | 特斯拉 | 汽車
-MU    | 美光 | 半導體
 AMD   | 超微 | 半導體
 
 # 自己新增的寫在下面，例如：
