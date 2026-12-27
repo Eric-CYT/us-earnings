@@ -9,22 +9,16 @@ AAPL  | 蘋果 | 科技平台
 GOOGL | Alphabet（Google） | 科技平台
 MSFT  | 微軟 | 科技平台
 NVDA  | 輝達 | 半導體
-AMZN  | 亞馬遜 | 零售與電商
 ANT   | Anthropic | 科技平台
 SPCX  | SpaceX | 航太
 AVGO  | 博通 | 半導體
 META  | Meta | 科技平台
 TSLA  | 特斯拉 | 汽車
-LLY   | 禮來 | 製藥
-BRK.B | 波克夏海瑟威 | 金融
-WMT   | 沃爾瑪 | 零售與電商
 MU    | 美光 | 半導體
-V     | Visa | 支付
-JPM   | 摩根大通 | 金融
 AMD   | 超微 | 半導體
-XOM   | 埃克森美孚 | 能源
-JNJ   | 嬌生 | 製藥
-MA    | 萬事達卡 | 支付
 
 # 自己新增的寫在下面，例如：
 # TSM | 台積電 | 半導體
+PLTR | Palantir
+ORCL | 甲骨文
+FIGR | FIGURE AI
