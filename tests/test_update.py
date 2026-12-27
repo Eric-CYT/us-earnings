@@ -219,6 +219,20 @@ class Market(unittest.TestCase):
         self.assertEqual([r["ticker"] for r in m["gp"]], ["T1", "T2", "T5"])
         self.assertAlmostEqual(m["gp"][0]["gm"], .6)
 
+    def test_reverse_merger_is_excluded(self):
+        # 公司 2 的去年全年改用併購後主體的數字，和當時的單季加總對不起來
+        real = self.json
+
+        def fake(url):
+            r = real(url)
+            if "companyfacts/CIK0000000002" in url:
+                r["facts"]["us-gaap"]["Revenues"]["units"]["USD"].append(
+                    row("2024-10-01", "2025-09-30", 3e9, "2026-11-20", 2026, "FY", "10-K"))
+            return r
+        self.json = fake
+        m = u.scan_market(self, date(2026, 12, 27))
+        self.assertEqual([r["ticker"] for r in m["rev"]], ["T1", "T5"])
+
     def test_new_quarter_waits_for_enough_companies(self):
         self.assertEqual(u.frame_periods(date(2027, 2, 1))[0], "CY2025Q1")
         self.assertEqual(u.frame_periods(date(2027, 2, 1))[-4:], ["CY2027Q1", "CY2025", "CY2026", "CY2027"])

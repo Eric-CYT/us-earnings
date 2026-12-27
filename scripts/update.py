@@ -75,6 +75,7 @@ SHOW_FORMS = PERIODIC_FORMS | {"8-K", "6-K"}
 SHOW_FORMS |= {f + "/A" for f in SHOW_FORMS}
 
 SIC_ZH = [
+    (1000, 1099, "金屬礦業"), (3310, 3399, "金屬"), (7800, 7999, "影視娛樂"),
     (1300, 1399, "能源"), (2000, 2099, "食品飲料"), (2100, 2199, "菸草"),
     (2833, 2836, "製藥"), (2840, 2844, "日用品"), (2911, 2911, "能源"),
     (3570, 3579, "電腦硬體"), (3663, 3669, "通訊設備"), (3674, 3674, "半導體"),
@@ -541,9 +542,13 @@ def growth_table(sources, floor):
     return out
 
 
-def scan_market(http, today):
+def load_listing(http):
+    return http.json("https://www.sec.gov/files/company_tickers_exchange.json")["data"]
+
+
+def scan_market(http, today, listing=None):
     listed = {}
-    for cik, name, ticker, exch in http.json("https://www.sec.gov/files/company_tickers_exchange.json")["data"]:
+    for cik, name, ticker, exch in listing or load_listing(http):
         if exch and exch != "OTC":
             listed.setdefault(int(cik), (norm(ticker), name))
     periods = frame_periods(today)
@@ -571,12 +576,22 @@ def scan_market(http, today):
         """用這家公司的完整申報資料再算一次，兩邊一致才列入。"""
         if cik not in cache:
             facts = http.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json").get("facts", {})
-            cache[cik] = {quarter_index(d(r["end"])): r for r in build_financials(facts)["quarters"]}
-        now, old = cache[cik].get(quarter), cache[cik].get(quarter - 4)
+            cache[cik] = build_financials(facts)
+        fin = cache[cik]
+        rows = {quarter_index(d(r["end"])): r for r in fin["quarters"]}
+        now, old = rows.get(quarter), rows.get(quarter - 4)
         if not now or not old or now[key] is None or not old[key]:
             return None
         if abs(now[key] - pair[0]) > abs(pair[0]) * .02 or abs(old[key] - pair[1]) > abs(pair[1]) * .02:
             return None
+        # 四季加總要等於全年。反向併購（如 FuboTV 併入 Hulu Live）後全年會改用新主體的數字，
+        # 但舊的單季仍是併購前的公司，拿來比較會高估成長
+        for y in fin["annual"]:
+            q = quarter_index(d(y["end"]))
+            if quarter - 8 < q <= quarter and y[key]:
+                four = [rows.get(q - i, {}).get(key) for i in range(4)]
+                if None not in four and abs(sum(four) - y[key]) > abs(y[key]) * .05:
+                    return None
         return now, old
 
     def top(table, key):
@@ -713,7 +728,10 @@ def main(http=None, watch_path=WATCHLIST, out=OUT, today=None):
         "branch": os.environ.get("GITHUB_REF_NAME", "main"),
         "scheduled": bool(av), "warnings": warnings, "companies": companies})
     try:  # 附加功能，失敗時保留上次的排行，不影響其他資料
-        m = scan_market(http, today)
+        listing = load_listing(http)
+        # 網頁「管理清單」搜尋用的代號表
+        write_json(out / "tickers.json", [[norm(t), n] for _, n, t, x in listing if x and x != "OTC"])
+        m = scan_market(http, today, listing)
         write_json(out / "market.json", m)
         print(f"全市場排行：{m['quarter']}，掃描 {m['count']} 家，"
               f"營收 {[r['ticker'] for r in m['rev']]}，毛利 {[r['ticker'] for r in m['gp']]}")

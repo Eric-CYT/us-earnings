@@ -4,9 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>美股財報簿</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https://api.github.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
 <meta name="description" content="追蹤美股公司的財報數據、申報文件與公布日">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=2">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 <a class="skip" href="#main">跳到內容</a>
@@ -26,7 +27,8 @@
 </header>
 <main id="main" tabindex="-1"><p class="empty">載入中…</p></main>
 <footer id="foot"></footer>
+<dialog id="mgr" aria-labelledby="mgr-t"></dialog>
 <div id="tip" role="status" hidden></div>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>
