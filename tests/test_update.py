@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -78,6 +80,57 @@ class Calc(unittest.TestCase):
         self.assertEqual((fin["currency"], fin["annual"][0]["rev"], fin["quarters"]), ("TWD", 3e12, []))
 
 
+    # 以下為 SEC 真實數字：Alphabet 2022 年 1 拆 20（SEC 沒有整體股數，只能由 EPS 判斷）
+    GOOGL_EPS = [
+        row("2021-01-01", "2021-03-31", 26.29, "2021-04-28", 2021, "Q1"),
+        row("2021-01-01", "2021-03-31", 26.29, "2022-04-27", 2022, "Q1"),
+        row("2021-04-01", "2021-06-30", 27.26, "2021-07-28", 2021, "Q2"),
+        row("2021-04-01", "2021-06-30", 1.36, "2022-07-27", 2022, "Q2"),
+        row("2021-07-01", "2021-09-30", 27.99, "2021-10-27", 2021, "Q3"),
+        row("2021-07-01", "2021-09-30", 1.4, "2022-10-26", 2022, "Q3"),
+        row("2021-01-01", "2021-09-30", 81.53, "2021-10-27", 2021, "Q3"),
+        row("2021-01-01", "2021-09-30", 4.08, "2022-10-26", 2022, "Q3"),
+        row("2021-01-01", "2021-12-31", 112.2, "2022-02-02", 2021, "FY", "10-K"),
+        row("2021-01-01", "2021-12-31", 5.61, "2023-02-03", 2022, "FY", "10-K"),
+    ]
+
+    def test_split_from_eps_only(self):
+        ni = [dict(r, val=1e9) for r in self.GOOGL_EPS]
+        fin = u.build_financials({"us-gaap": {"EarningsPerShareDiluted": {"units": {"USD/shares": self.GOOGL_EPS}},
+                                              "NetIncomeLoss": {"units": {"USD": ni}}}})
+        self.assertEqual([q["eps"] for q in fin["quarters"]], [1.31, 1.36, 1.4, 1.53])
+
+    def test_single_eps_restatement_is_not_a_split(self):
+        self.assertEqual(u.find_splits([], [row("2021-01-01", "2021-12-31", 4, "2022-02-01"),
+                                            row("2021-01-01", "2021-12-31", 2, "2023-02-01")]), [])
+
+    def test_trailing_twelve_months_is_not_a_fiscal_year(self):
+        # 亞馬遜在 10-Q 附上近 12 個月合計
+        ni = [row("2025-01-01", "2025-12-31", 77670e6, "2026-02-06", 2025, "FY", "10-K"),
+              row("2025-10-01", "2026-09-30", 134779e6, "2026-10-30", 2026, "Q3")]
+        fin = u.build_financials({"us-gaap": {"NetIncomeLoss": {"units": {"USD": ni}}}})
+        self.assertEqual([y["label"] for y in fin["annual"]], ["FY2025"])
+
+    def test_first_quarter_from_half_year(self):
+        q, _, _ = u.to_periods({("2026-01-01", "2026-06-30"): 100, ("2026-04-01", "2026-06-30"): 60}, backward=True)
+        self.assertEqual(q[date(2026, 3, 31)], 40)
+
+    def test_wrong_fiscal_year_is_outvoted(self):
+        # SEC 把輝達 2019/04 那一季標成 FY2019，和前後不一致
+        rows = [row("2018-10-29", "2019-01-27", 1, "2019-02-21", 2019, "FY", "10-K"),
+                row("2019-01-28", "2019-04-28", 1, "2019-05-16", 2019, "Q1"),
+                row("2019-07-29", "2019-10-27", 1, "2019-11-20", 2020, "Q3"),
+                row("2019-10-28", "2020-01-26", 1, "2020-02-20", 2020, "FY", "10-K")]
+        fin = u.build_financials({"us-gaap": {"NetIncomeLoss": {"units": {"USD": rows}}}})
+        self.assertEqual([q["label"] for q in fin["quarters"]], ["FY2019 Q4", "FY2020 Q1", "FY2020 Q3", "FY2020 Q4"])
+
+    def test_predecessor_facts_are_merged(self):
+        new = {"us-gaap": {"Revenues": {"units": {"USD": [row("2026-07-01", "2026-09-30", 113164e6, "2026-11-02", 2026, "Q3")]}}}}
+        old = {"us-gaap": {"Revenues": {"units": {"USD": [row("2026-01-01", "2026-03-31", 85138e6, "2026-05-04", 2026, "Q1")]}}}}
+        q = u.build_financials(u.merge_facts(new, old))["quarters"]
+        self.assertEqual([(x["label"], x["rev"]) for x in q], [("FY2026 Q1", 85138e6), ("FY2026 Q3", 113164e6)])
+
+
 class Calendar(unittest.TestCase):
     def filings(self, pairs):
         out = []
@@ -114,6 +167,63 @@ class Calendar(unittest.TestCase):
             u.parse_av_calendar('{"Information": "limit"}', date(2026, 12, 27))
 
 
+class Market(unittest.TestCase):
+    """模擬 SEC 全市場資料：DEC 為一般曆年公司，SEP 的本季是第四季（只能由全年推算）。"""
+    REV = {1: (100, 300), 2: (200, 400), 3: (100, 900), 4: (5, 500), 5: (100, 110), 6: (100, 250), 7: (100, 9000)}
+
+    def json(self, url):
+        import re
+        if "tickers_exchange" in url:
+            return {"data": [[c, f"Co {c}", f"T{c}", "OTC" if c == 6 else "NYSE"] for c in range(1, 8)]}
+        if "submissions" in url:
+            return {"sic": "3674"}
+        qs = {}
+        for c, (old, new) in self.REV.items():
+            for y in (2024, 2025, 2026):
+                for n in range(4):
+                    v = (new if (y, n) >= (2026, 0) else old) * 1e6
+                    qs[(c, y, n)] = v
+        b = [("01-01", "03-31"), ("04-01", "06-30"), ("07-01", "09-30"), ("10-01", "12-31")]
+        m = re.search(r"companyfacts/CIK(\d+)", url)
+        if m:
+            c = int(m[1])
+            bad = 1000 if c == 3 else 1   # 公司 3 的兩份資料不一致，應被剔除
+            rows = [row(f"{y}-{b[n][0]}", f"{y}-{b[n][1]}", v * bad, f"{y + n // 3}-{('05', '08', '11', '02')[n]}-01", y, f"Q{n + 1}")
+                    for (cc, y, n), v in qs.items() if cc == c and (y, n) <= (2026, 2)]
+            gp = [dict(r, val=r["val"] * (.6 if r["start"] >= "2026" else .3)) for r in rows]
+            return {"facts": {"us-gaap": {"Revenues": {"units": {"USD": rows}}, "GrossProfit": {"units": {"USD": gp}}}}}
+        tag, per = re.search(r"us-gaap/(\w+)/USD/CY(\w+)\.json", url).groups()
+        k = {"Revenues": 1, "GrossProfit": .5}.get(tag)
+        y, n = int(per[:4]), int(per[5]) - 1 if len(per) > 4 else None
+        if k is None or (n is not None and (y, n) > (2026, 2)) or (n is None and y != 2026 and y != 2025):
+            raise urllib.error.HTTPError(url, 404, "", {}, None)
+        g = lambda yy: 1 if tag == "Revenues" else (.6 if yy == 2026 else .3)
+        out = []
+        for c in self.REV:
+            if c == 2:   # 會計年度 9 月底結束：第三個日曆季只出現在全年數字裡
+                if n is None:
+                    s = [(y - 1, 3), (y, 0), (y, 1), (y, 2)]
+                    out.append({"cik": c, "start": f"{y - 1}-10-01", "end": f"{y}-09-30", "val": sum(qs[(c, *x)] * g(x[0]) for x in s)})
+                    continue
+                if n == 2:
+                    continue
+            if n is not None:
+                out.append({"cik": c, "start": f"{y}-{b[n][0]}", "end": f"{y}-{b[n][1]}", "val": qs[(c, y, n)] * g(y)})
+        return {"data": out}
+
+    def test_scan(self):
+        m = u.scan_market(self, date(2026, 12, 27))
+        self.assertEqual(m["quarter"], "2026 Q3")
+        # 3 資料不一致、4 基期太小、6 為 OTC、7 超過 50 倍，都不列入；2 的本季由全年推算
+        self.assertEqual([(r["ticker"], r["now"] / r["old"]) for r in m["rev"]], [("T1", 3), ("T2", 2), ("T5", 1.1)])
+        self.assertEqual([r["ticker"] for r in m["gp"]], ["T1", "T2", "T5"])
+        self.assertAlmostEqual(m["gp"][0]["gm"], .6)
+
+    def test_new_quarter_waits_for_enough_companies(self):
+        self.assertEqual(u.frame_periods(date(2027, 2, 1))[0], "CY2025Q1")
+        self.assertEqual(u.frame_periods(date(2027, 2, 1))[-4:], ["CY2027Q1", "CY2025", "CY2026", "CY2027"])
+
+
 class EndToEnd(unittest.TestCase):
     def test_watchlist(self):
         w = u.read_watchlist("# x\nbrk.b｜波克夏｜金融\nTSM\nTSM\n")
@@ -132,7 +242,7 @@ class EndToEnd(unittest.TestCase):
                         raise RuntimeError("HTTP 503")
                     return {"name": "X", "sic": "3674", "filings": {"recent": {}, "files": []}}
                 raise urllib.error.HTTPError(url, 404, "", {}, None)
-        with tempfile.TemporaryDirectory() as t:
+        with contextlib.redirect_stdout(io.StringIO()), tempfile.TemporaryDirectory() as t:
             t = Path(t)
             wl = t / "w.txt"
             wl.write_text("AAA\nBBB\nNOPE\n", encoding="utf-8")

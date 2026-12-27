@@ -493,6 +493,120 @@ def industry_name(sic, desc):
     return next((z for lo, hi, z in SIC_ZH if lo <= n <= hi), (desc or "未分類").strip())
 
 
+# ---------- 全市場成長排行 ----------
+SCAN_REV = ["Revenues", "RevenuesNetOfInterestExpense",
+            "RevenueFromContractWithCustomerExcludingAssessedTax",
+            "RevenueFromContractWithCustomerIncludingAssessedTax"]
+MIN_REV, MIN_GP = 1e8, 3e7   # 去年同期至少 1 億美元營收、3 千萬美元毛利，排除基期太小的公司
+MAX_GROWTH = 50              # 超過 50 倍幾乎都是申報單位錯誤
+
+
+def frame_periods(today):
+    """最近 9 個日曆季與 3 個年度。季 = 年*4+季序(0-3)。"""
+    q = today.year * 4 + (today.month - 1) // 3
+    return [f"CY{i // 4}Q{i % 4 + 1}" for i in range(q - 8, q + 1)] + [f"CY{today.year - i}" for i in (2, 1, 0)]
+
+
+def load_frames(http, tag, periods):
+    """回傳 {cik: {日曆季: 金額}}。10-K 沒有單獨第四季，用全年減其餘三季。"""
+    flows = {}
+    for p in periods:
+        try:
+            data = http.json(f"https://data.sec.gov/api/xbrl/frames/us-gaap/{tag}/USD/{p}.json")["data"]
+        except urllib.error.HTTPError:
+            continue  # 該期間還沒有公司使用這個項目
+        for r in data:
+            flows.setdefault(r["cik"], {})[(r["start"], r["end"])] = r["val"]
+    out = {}
+    for cik, flow in flows.items():
+        q, a, _ = to_periods(flow)
+        for e, total in a.items():
+            prev = [v for k, v in q.items() if 60 < (e - k).days < 300]
+            if near(q, e) is None and len(prev) == 3:
+                q[e] = total - sum(prev)
+        out[cik] = {quarter_index(e): v for e, v in q.items()}
+    return out
+
+
+def growth_table(sources, floor):
+    """sources 依優先順序；同一家公司的兩期必須來自同一個項目，避免口徑不同。
+    回傳 {季: {cik: (本季, 去年同期)}}。"""
+    out = {}
+    for src in sources:
+        for cik, vals in src.items():
+            for q, v in vals.items():
+                old = vals.get(q - 4)
+                if old is not None and old >= floor and cik not in out.get(q, {}):
+                    out.setdefault(q, {})[cik] = (v, old)
+    return out
+
+
+def scan_market(http, today):
+    listed = {}
+    for cik, name, ticker, exch in http.json("https://www.sec.gov/files/company_tickers_exchange.json")["data"]:
+        if exch and exch != "OTC":
+            listed.setdefault(int(cik), (norm(ticker), name))
+    periods = frame_periods(today)
+    rev_src = [load_frames(http, t, periods) for t in SCAN_REV]
+    gp = load_frames(http, "GrossProfit", periods)
+    cost = load_frames(http, "CostOfRevenue", periods)
+    calc = {}
+    for cik, c in cost.items():
+        src = next((s[cik] for s in rev_src if cik in s), {})
+        calc[cik] = {q: src[q] - v for q, v in c.items() if q in src}
+    rev_t = {q: {c: v for c, v in t.items() if c in listed}
+             for q, t in growth_table(rev_src, MIN_REV).items()}
+    gp_t = growth_table([gp, calc], MIN_GP)
+    if not rev_t:
+        raise RuntimeError("SEC 沒有回傳全市場資料")
+    # 財報季剛開始時最新一季的公司還很少，等達到六成才換季
+    most = max(len(t) for t in rev_t.values())
+    quarter = max(q for q, t in rev_t.items() if len(t) >= 0.6 * most)
+    revs = rev_t[quarter]
+    gps = {c: v for c, v in gp_t.get(quarter, {}).items() if c in revs and v[0] <= revs[c][0] * 1.001}
+
+    cache = {}
+
+    def verify(cik, key, pair):
+        """用這家公司的完整申報資料再算一次，兩邊一致才列入。"""
+        if cik not in cache:
+            facts = http.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json").get("facts", {})
+            cache[cik] = {quarter_index(d(r["end"])): r for r in build_financials(facts)["quarters"]}
+        now, old = cache[cik].get(quarter), cache[cik].get(quarter - 4)
+        if not now or not old or now[key] is None or not old[key]:
+            return None
+        if abs(now[key] - pair[0]) > abs(pair[0]) * .02 or abs(old[key] - pair[1]) > abs(pair[1]) * .02:
+            return None
+        return now, old
+
+    def top(table, key):
+        rows = []
+        order = sorted(table, key=lambda c: table[c][0] / table[c][1], reverse=True)
+        for cik in [c for c in order if table[c][0] / table[c][1] < MAX_GROWTH][:30]:
+            try:
+                ok = verify(cik, key, table[cik])
+            except Exception as e:
+                print(f"排行略過 {listed[cik][0]}：{e}")
+                continue
+            if not ok:
+                continue
+            now, old = ok
+            sub = http.json(f"https://data.sec.gov/submissions/CIK{cik:010d}.json")
+            row = {"ticker": listed[cik][0], "name": listed[cik][1], "cik": cik, "end": now["end"],
+                   "industry": industry_name(sub.get("sic"), sub.get("sicDescription")),
+                   "now": now[key], "old": old[key]}
+            if key == "gp" and now["rev"] and old["rev"]:
+                row["gm"], row["gmOld"] = now["gp"] / now["rev"], old["gp"] / old["rev"]
+            rows.append(row)
+            if len(rows) == 5:
+                break
+        return rows
+
+    return {"quarter": f"{quarter // 4} Q{quarter % 4 + 1}", "count": len(revs), "gpCount": len(gps),
+            "minRev": MIN_REV, "minGp": MIN_GP, "rev": top(revs, "rev"), "gp": top(gps, "gp"),
+            "updated": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
 # ---------- 主流程 ----------
 def merge_facts(new, old):
     """把舊編號的財務數據併入新編號。"""
@@ -598,6 +712,13 @@ def main(http=None, watch_path=WATCHLIST, out=OUT, today=None):
         "repo": os.environ.get("GITHUB_REPOSITORY", ""),
         "branch": os.environ.get("GITHUB_REF_NAME", "main"),
         "scheduled": bool(av), "warnings": warnings, "companies": companies})
+    try:  # 附加功能，失敗時保留上次的排行，不影響其他資料
+        m = scan_market(http, today)
+        write_json(out / "market.json", m)
+        print(f"全市場排行：{m['quarter']}，掃描 {m['count']} 家，"
+              f"營收 {[r['ticker'] for r in m['rev']]}，毛利 {[r['ticker'] for r in m['gp']]}")
+    except Exception as e:
+        print(f"::warning::全市場排行更新失敗，保留上次結果：{type(e).__name__} {e}")
     return 0
 
 

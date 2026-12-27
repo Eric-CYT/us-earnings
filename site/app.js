@@ -144,11 +144,11 @@ function nextF(c) {
 const empty = (h, p) => `<div class="empty"><h1>${h}</h1>${p}</div>`;
 const opts = (list, v) => list.map(([k, n]) => `<option value="${esc(k)}"${k === v ? " selected" : ""}>${esc(n)}</option>`).join("");
 const seg = (id, list, v) => `<div class="seg" id="${id}">${list.map(([k, n]) => `<button type="button" data-v="${k}" aria-pressed="${k === v}">${n}</button>`).join("")}</div>`;
-const onSeg = (id, fn) => $$(`#${id} button`).forEach(b => b.onclick = () => { fn(b.dataset.v); $(`#${id} [data-v="${b.dataset.v}"]`)?.focus(); });
+const onSeg = (id, fn) => $$(`#${id} button`).forEach(b => b.onclick = async () => { await fn(b.dataset.v); $(`#${id} [data-v="${b.dataset.v}"]`)?.focus(); });
 const editUrl = () => DB?.repo ? `https://github.com/${DB.repo}/edit/${DB.branch}/config/watchlist.txt` : "";
 
 /* ---------- 總覽 ---------- */
-const home = { sort: "ticker0", dir: 1, ind: "" };
+const home = { sort: "ticker0", dir: 1, ind: "", ...store.get("home", {}) };
 function viewHome() {
   const cols = [
     ["ticker0", "公司", c => DB.companies.indexOf(c), coLink],
@@ -158,12 +158,17 @@ function viewHome() {
     ["g", "營收年增", c => yoy(series(c), latest(c), "rev"), c => growF(yoy(series(c), latest(c), "rev"))],
     ["ni", "淨利（億）", c => latest(c)?.ni, c => money(latest(c)?.ni)],
     ["gni", "淨利年增", c => yoy(series(c), latest(c), "ni"), c => growF(yoy(series(c), latest(c), "ni"))],
+    ["ggp", "毛利年增", c => yoy(series(c), latest(c), "gp"), c => growF(yoy(series(c), latest(c), "gp"))],
     ["eps", "EPS", c => latest(c)?.eps, c => epsF(latest(c)?.eps)],
     ["nm", "淨利率", c => latest(c) && PM.nm.f(latest(c)), c => pctF(latest(c) && PM.nm.f(latest(c)))],
     ["spark", "近 8 期營收", null, spark],
     ["next", "下次公布", c => c.next?.date, nextF]
   ];
   const inds = [...new Set(DB.companies.map(c => c.industry))];
+  if (!cols.some(c => c[2] && c[0] === home.sort)) home.sort = "ticker0";
+  if (!inds.includes(home.ind)) home.ind = "";
+  store.set("home", home);
+  const first = k => ["ticker0", "ind", "next"].includes(k) ? 1 : -1;
   const col = cols.find(c => c[0] === home.sort), val = c => { const v = col[2](c); return home.sort !== "ind" && home.sort !== "end" && home.sort !== "next" && typeof v === "string" ? null : v ?? null; };
   const rows = DB.companies.filter(c => !home.ind || c.industry === home.ind).sort((a, b) => {
     const x = val(a), y = val(b);
@@ -175,14 +180,51 @@ function viewHome() {
   <p class="sub">最新一期財報，點公司看完整數據與申報文件。</p>${warn()}
   ${soon.length ? `<ul class="upnext" aria-label="即將公布財報">${soon.map(c => `<li><a href="#/c/${encodeURIComponent(c.ticker)}">${esc(c.ticker)}</a> ${md(c.next.date)}${c.next.kind === "estimated" ? "（推估）" : ""}</li>`).join("")}</ul>` : ""}
   <div class="bar"><label>產業 <select id="ind">${opts([["", "全部"], ...inds.map(i => [i, i])], home.ind)}</select></label>
+  <label>排序 <select id="srt">${opts(cols.filter(c => c[2]).map(c => [c[0], c[0] === "ticker0" ? "清單順序" : c[1].replace("（億）", "")]), home.sort)}</select></label>
+  <button type="button" id="dir">${home.sort === "ticker0" ? (home.dir > 0 ? "由上到下" : "由下到上") : home.sort === "next" ? (home.dir > 0 ? "由近到遠" : "由遠到近") : ["ind", "end"].includes(home.sort) ? (home.dir > 0 ? "順序 ▲" : "倒序 ▼") : home.dir > 0 ? "由低到高 ▲" : "由高到低 ▼"}</button>
   ${editUrl() ? `<a class="push" href="${esc(editUrl())}" target="_blank" rel="noopener">新增或移除股票</a>` : ""}</div>
-  <div class="sheet"><table><thead><tr>${cols.map(([k, n, f, , cl]) => `<th scope="col" class="${cl || ""}"${k === home.sort ? ` aria-sort="${home.dir > 0 ? "ascending" : "descending"}"` : ""}>${f ? `<button type="button" data-s="${k}">${n}${k === home.sort && k !== "ticker0" ? (home.dir > 0 ? " ▲" : " ▼") : ""}</button>` : n}</th>`).join("")}</tr></thead>
+  <div class="sheet"><table><thead><tr>${cols.map(([k, n, f, , cl]) => `<th scope="col" class="${cl || ""}"${k === home.sort ? ` aria-sort="${home.dir > 0 ? "ascending" : "descending"}"` : ""}>${f ? `<button type="button" data-s="${k}">${n}</button>` : n}</th>`).join("")}</tr></thead>
   <tbody>${rows.map(c => `<tr>${cols.map(([, , , f, cl]) => `<td class="${cl || ""}">${f(c)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>
   <p class="foot">金額單位為億，未註明者為美元。紅字代表負數或衰退。只交年報的外國公司顯示全年數字。</p>`;
   $("#ind").onchange = e => { home.ind = e.target.value; viewHome(); $("#ind").focus(); };
-  $$("[data-s]").forEach(b => b.onclick = () => { const k = b.dataset.s; home.dir = home.sort === k ? -home.dir : ["ticker0", "ind", "next"].includes(k) ? 1 : -1; home.sort = k; viewHome(); $(`[data-s="${k}"]`).focus(); });
+  $("#srt").onchange = e => { home.sort = e.target.value; home.dir = first(home.sort); viewHome(); $("#srt").focus(); };
+  $("#dir").onclick = () => { home.dir = -home.dir; viewHome(); $("#dir").focus(); };
+  $$("[data-s]").forEach(b => b.onclick = () => { const k = b.dataset.s; home.dir = home.sort === k ? -home.dir : first(k); home.sort = k; viewHome(); $(`[data-s="${k}"]`).focus(); });
 }
 const warn = () => DB.warnings?.length ? `<div class="note">${DB.warnings.map(w => `<p>${esc(w)}</p>`).join("")}</div>` : "";
+
+/* ---------- 成長排行 ---------- */
+const rank = { src: "mine" };
+let market;
+async function viewRank() {
+  if (rank.src === "all" && market === undefined) {
+    main.innerHTML = `<p class="empty">載入中…</p>`;
+    try { const r = await fetch(`data/market.json?v=${encodeURIComponent(DB.updated)}`); if (!r.ok) throw 0; market = await r.json(); } catch { market = null; }
+    if (route().v !== "rank") return;
+  }
+  const mine = rank.src === "mine";
+  const own = k => DB.companies.map(c => {
+    const r = c.quarters.at(-1), p = r && yearAgo(c.quarters, r);
+    return r && p && has(r[k]) && p[k] > 0 ? { c, end: r.end, now: r[k], old: p[k], gm: div(r.gp, r.rev), gmOld: div(p.gp, p.rev) } : null;
+  }).filter(Boolean).sort((a, b) => b.now / b.old - a.now / a.old);
+  const who = r => {
+    const c = r.c || by[r.ticker];
+    return c ? coLink(c) : `<a class="co" href="https://www.sec.gov/edgar/browse/?CIK=${+r.cik}" target="_blank" rel="noopener"><b>${esc(r.ticker)}</b><small>${esc(r.name)}</small></a>`;
+  };
+  const pp = r => { if (!has(r.gm) || !has(r.gmOld)) return ""; const x = (r.gm - r.gmOld) * 100; return ` <small>${neg(x, (x > 0 ? "+" : "") + nf(x, 1))}</small>`; };
+  const table = (rows, g) => !rows.length ? `<p class="empty">目前沒有符合條件的公司。</p>` : `<div class="sheet"><table><thead><tr><th scope="col">公司</th><th scope="col">${g ? "毛利" : "營收"}年增</th><th scope="col">本季（億）</th><th scope="col">去年同期（億）</th>${g ? `<th scope="col">毛利率</th>` : ""}<th scope="col" class="l">${mine ? "本季截止" : "產業"}</th></tr></thead><tbody>
+  ${rows.slice(0, 5).map((r, i) => `<tr><td><div class="rk"><span>${i + 1}</span>${who(r)}</div></td><td class="big">${growF(r.now / r.old - 1)}</td><td>${money(r.now)}</td><td>${money(r.old)}</td>${g ? `<td>${pctF(r.gm)}${pp(r)}</td>` : ""}<td class="l">${mine ? r.end.slice(0, 7).replace("-", "/") : esc(r.industry)}</td></tr>`).join("")}</tbody></table></div>`;
+  const rv = mine ? own("rev") : market?.rev || [], gp = mine ? own("gp") : market?.gp || [];
+  const noGp = mine ? DB.companies.filter(c => c.quarters.length && !gp.some(r => r.c === c)).map(c => c.ticker) : [];
+  main.innerHTML = `<h1>當季成長前五名</h1><p class="sub">和去年同一季相比，每次更新資料時自動重新計算。</p>
+  <div class="bar">${seg("rsrc", [["mine", "我的追蹤清單"], ["all", "全美股"]], rank.src)}</div>
+  ${!mine && !market ? empty("全美股掃描還沒有結果", "<p>下次自動更新後就會出現。想馬上執行，可以到 GitHub 的 Actions 頁面按 Run workflow。</p>") : `
+  <div class="ranks"><section><h2>營收成長</h2>${table(rv, false)}</section><section><h2>毛利成長</h2>${table(gp, true)}</section></div>
+  <p class="foot">${mine ? `從 ${DB.companies.length} 家追蹤公司中比較各自最新一季，各公司的會計季不同。${noGp.length ? `沒有列入毛利排行：${noGp.map(esc).join("、")}（未提供毛利，或沒有可比較的去年同期數字）。` : ""}`
+    : `日曆季 ${esc(market.quarter)}，掃描 ${nf(market.count, 0)} 家在美國交易所上市、以美元申報季報的公司，其中 ${nf(market.gpCount, 0)} 家有毛利。只計入去年同期營收至少 ${nf(market.minRev / 1e8, 0)} 億美元的公司，毛利排行另需去年同期毛利至少 ${nf(market.minGp / 1e4, 0)} 萬美元。`}</p>
+  <p class="foot">毛利率旁的小字是和去年同期相差的百分點。高成長可能來自併購、一次性收入或去年基期偏低，不代表會持續。${mine ? "" : "想追蹤榜上的公司，把代號加進追蹤清單就會有完整數據。"}${!mine && editUrl() ? ` <a href="${esc(editUrl())}" target="_blank" rel="noopener">編輯追蹤清單</a>` : ""}</p>`}`;
+  onSeg("rsrc", v => { rank.src = v; return viewRank(); });
+}
 
 /* ---------- 單一公司 ---------- */
 const ROWS = [
@@ -263,7 +305,7 @@ function viewCompare(arg) {
   const nice = k => cmp.per === "q" ? k.slice(2).replace("Q", " Q") : k;
   const tips = keys.map((k, i) => [k.replace("Q", " Q"), ...sets.map(s => `${s.k} ${idx ? (has(s.v[i]) ? nf(s.v[i], 0) : "—") : plain(T, s.v[i])}`)].join("\n"));
   const has2 = sets.some(s => s.v.some(has));
-  const w = Math.max(300, Math.min(1190, main.clientWidth - (innerWidth < 640 ? 68 : 132)));
+  const w = Math.max(300, Math.min(1310, main.clientWidth - (innerWidth < 640 ? 68 : 132)));
   main.innerHTML = `<h1>公司比較</h1><p class="sub">最多選 6 家。各公司會計年度不同，這裡依實際日期對齊到相同的日曆季。</p>
   <div class="chips" id="pick" role="group" aria-label="選擇公司">${DB.companies.map(c => `<button type="button" class="chip" data-t="${esc(c.ticker)}" aria-pressed="${sel.includes(c.ticker)}" title="${esc(nameOf(c))}"${!sel.includes(c.ticker) && sel.length >= 6 ? " disabled" : ""}>${esc(c.ticker)}</button>`).join("")}</div>
   <div class="bar" style="margin-top:20px"><label>指標 <select id="met">${opts(Object.entries(PM).map(([k, v]) => [k, v.n]), cmp.m)}</select></label>
@@ -279,11 +321,24 @@ function viewCompare(arg) {
 function median(a) { const s = a.filter(has).sort((x, y) => x - y), n = s.length; return n ? (s[(n - 1) >> 1] + s[n >> 1]) / 2 : null; }
 function tmTable(cs, med) {
   const d = cs.map(c => [c, ttm(c)]), mixed = new Set(cs.map(c => c.currency)).size > 1;
-  return `<div class="sheet"><table><thead><tr><th scope="col">公司</th><th scope="col" class="l">期間</th>${Object.values(TM).map(m => `<th scope="col">${m.n}${m.t === "m" ? "（億）" : ""}</th>`).join("")}</tr></thead><tbody>
-  ${d.map(([c, t]) => `<tr><td>${coLink(c)}</td><td class="l">${t ? `${esc(t.kind)} <small>至 ${t.end.slice(0, 7).replace("-", "/")}</small>` : DASH}</td>${Object.values(TM).map(m => `<td>${t ? show(m.t, m.f(t)) : DASH}${t && m.t === "m" && c.currency !== "USD" ? ` <small>${esc(cur(c.currency))}</small>` : ""}</td>`).join("")}</tr>`).join("")}
+  return `<div class="sheet"><table class="sortable"><thead><tr><th scope="col"><button type="button">公司</button></th><th scope="col" class="l">期間</th>${Object.values(TM).map(m => `<th scope="col"><button type="button">${m.n}${m.t === "m" ? "（億）" : ""}</button></th>`).join("")}</tr></thead><tbody>
+  ${d.map(([c, t]) => `<tr><td data-v="${esc(c.ticker)}">${coLink(c)}</td><td class="l">${t ? `${esc(t.kind)} <small>至 ${t.end.slice(0, 7).replace("-", "/")}</small>` : DASH}</td>${Object.values(TM).map(m => `<td data-v="${t && has(m.f(t)) ? m.f(t) : ""}">${t ? show(m.t, m.f(t)) : DASH}${t && m.t === "m" && c.currency !== "USD" ? ` <small>${esc(cur(c.currency))}</small>` : ""}</td>`).join("")}</tr>`).join("")}
   ${med && cs.length > 1 ? `<tr class="sum"><td>中位數</td><td></td>${Object.values(TM).map(m => `<td>${m.t === "m" && mixed ? DASH : show(m.t, median(d.map(([, t]) => t ? m.f(t) : null)))}</td>`).join("")}</tr>` : ""}</tbody></table></div>
   <p class="foot">不足連續四季的公司改用最近一個完整年度。股東權益報酬率以期末股東權益計算。金融業沒有毛利與一般定義的營業利益，因此留白。</p>`;
 }
+
+/* 點欄位標題就地排序；空值與中位數固定在最後 */
+document.addEventListener("click", e => {
+  const b = e.target.closest?.("table.sortable thead button"); if (!b) return;
+  const th = b.closest("th"), i = th.cellIndex, body = th.closest("table").tBodies[0], text = i === 0;
+  const dir = th.getAttribute("aria-sort") === (text ? "ascending" : "descending") ? (text ? -1 : 1) : (text ? 1 : -1);
+  th.parentNode.querySelectorAll("[aria-sort]").forEach(x => x.removeAttribute("aria-sort"));
+  th.setAttribute("aria-sort", dir > 0 ? "ascending" : "descending");
+  const v = r => r.cells[i].dataset.v ?? "";
+  const rows = [...body.rows].filter(r => !r.classList.contains("sum")), sum = body.querySelector(".sum");
+  rows.sort((x, y) => { const a = v(x), c = v(y); return a === "" || c === "" ? (a === "") - (c === "") : (text ? a.localeCompare(c) : a - c) * dir; });
+  body.append(...rows, ...(sum ? [sum] : []));
+});
 
 /* ---------- 同產業 ---------- */
 const ind = { m: "g" };
@@ -340,10 +395,10 @@ function route() {
 }
 function render() {
   tip.hidden = true;
-  const { v, arg } = route(), nav = { compare: "compare", industry: "industry", calendar: "calendar" }[v] || "home";
+  const { v, arg } = route(), nav = { rank: "rank", compare: "compare", industry: "industry", calendar: "calendar" }[v] || "home";
   $$("[data-nav]").forEach(a => a.dataset.nav === nav ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  document.title = (v === "c" ? `${arg} 財報` : { compare: "公司比較", industry: "同產業比較", calendar: "財報公布日曆" }[v] || "總覽") + "｜美股財報簿";
-  ({ c: () => viewCompany(arg), compare: () => viewCompare(arg), industry: () => viewIndustry(arg), calendar: viewCalendar }[v] || viewHome)();
+  document.title = (v === "c" ? `${arg} 財報` : { rank: "成長排行", compare: "公司比較", industry: "同產業比較", calendar: "財報公布日曆" }[v] || "總覽") + "｜美股財報簿";
+  ({ rank: viewRank, c: () => viewCompany(arg), compare: () => viewCompare(arg), industry: () => viewIndustry(arg), calendar: viewCalendar }[v] || viewHome)();
 }
 $("#jump").onsubmit = e => {
   e.preventDefault(); const q = $("#jumpbox").value.trim().toUpperCase().replace(/[./]/g, "-"); if (!q) return;
