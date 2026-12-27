@@ -43,6 +43,7 @@ FLOWS = {
             "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",
             "CashFlowsFromUsedInOperatingActivities"],
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+              "PaymentsToAcquireOtherPropertyPlantAndEquipment",
               "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"],
 }
 EPS = ["EarningsPerShareDiluted", "EarningsPerShareBasicAndDiluted",
@@ -62,6 +63,11 @@ INSTANTS = {
 }
 SPLIT_RATIOS = [1.5, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50]
 SPLIT_RATIOS += [1 / r for r in SPLIT_RATIOS]
+
+# 公司改組後 SEC 會給新編號，歷史財報留在舊編號下。{新編號: [舊編號]}
+PREDECESSORS = {
+    2115436: [34088],  # 埃克森美孚：2026/7/1 遷冊德州，改由 ExxonMobil Holdings 申報
+}
 
 ANNUAL_FORMS = {"10-K", "10-KT", "20-F", "40-F"}
 PERIODIC_FORMS = ANNUAL_FORMS | {"10-Q", "10-QT"}
@@ -170,33 +176,38 @@ def pick_currency(facts):
     return max(best, key=best.get)
 
 
-def find_splits(share_rows):
-    """同一期間的加權股數前後兩次申報差了整數倍，代表中間發生股票分割。
+def find_splits(share_rows, eps_rows=()):
+    """同一期間的加權股數（或 EPS）前後兩次申報差了整數倍，代表中間發生股票分割。
     回傳 [(生效後首次申報日, 倍數)]。"""
-    by = {}
-    for r in share_rows:
-        if r.get("start") and r["val"]:
-            by.setdefault((r["start"], r["end"]), []).append((r["filed"], r["val"]))
     hits = []
-    for lst in by.values():
-        lst.sort()
-        for (f1, v1), (f2, v2) in zip(lst, lst[1:]):
-            if f1 == f2 or v1 <= 0 or v2 <= 0:
-                continue
-            q = v2 / v1
-            for ratio in SPLIT_RATIOS:
-                if abs(q / ratio - 1) < 0.02:
-                    hits.append([f1, f2, ratio])
-                    break
-    merged = []
-    for lo, hi, ratio in sorted(hits, key=lambda x: x[1]):
+    for rows, is_eps in ((share_rows, False), (eps_rows, True)):
+        by = {}
+        for r in rows:
+            if r.get("start") and r["val"]:
+                by.setdefault((r["start"], r["end"]), []).append((r["filed"], r["val"]))
+        for lst in by.values():
+            lst.sort()
+            for (f1, v1), (f2, v2) in zip(lst, lst[1:]):
+                if f1 == f2 or v1 * v2 <= 0:
+                    continue
+                if is_eps and min(abs(v1), abs(v2)) < 0.5:
+                    continue  # 數字太小，四捨五入誤差會誤判
+                q = v1 / v2 if is_eps else v2 / v1
+                ratio = next((x for x in SPLIT_RATIOS if abs(q / x - 1) < 0.02), None)
+                if ratio:
+                    hits.append((f1, f2, ratio, is_eps))
+    merged = []  # [下界, 上界, 倍數, 股數證據數, EPS 證據數]
+    for lo, hi, ratio, is_eps in sorted(hits, key=lambda x: x[1]):
         for m in merged:
             if m[2] == ratio and max(m[0], lo) < min(m[1], hi):
                 m[0], m[1] = max(m[0], lo), min(m[1], hi)
                 break
         else:
-            merged.append([lo, hi, ratio])
-    return [(hi, ratio) for _, hi, ratio in merged]
+            m = [lo, hi, ratio, 0, 0]
+            merged.append(m)
+        m[4 if is_eps else 3] += 1
+    # 只有 EPS 的證據時至少要兩筆，避免把一般重編誤認成分割
+    return [(m[1], m[2]) for m in merged if m[3] or m[4] >= 2]
 
 
 def split_factor(filed, splits):
@@ -211,12 +222,14 @@ def latest_flow(rows, adjust=None):
     out = {}
     for r in sorted(rows, key=lambda r: r["filed"]):
         if r.get("start"):
+            if r.get("form", "").startswith("10-Q") and (d(r["end"]) - d(r["start"])).days > 300:
+                continue  # 有些公司（如亞馬遜）在季報附上近 12 個月合計，不是會計年度
             v = r["val"]
             out[(r["start"], r["end"])] = adjust(v, r["filed"]) if adjust else v
     return out
 
 
-def to_periods(flow):
+def to_periods(flow, backward=False):
     """把 {(起,迄): 值} 拆成單季與全年。
     10-K 沒有單獨的第四季、現金流量表只有累計數，所以用累計數相減求單季。"""
     q, a, derived = {}, {}, set()
@@ -235,6 +248,16 @@ def to_periods(flow):
                 q[e] = v - v2
                 derived.add(e)
                 break
+    if backward:
+        # 剛上市的公司只有「上半年」與「第二季」，相減可得第一季
+        for s, e, v in items:
+            if not 165 <= (e - s).days + 1 <= 195:
+                continue
+            for s2, e2, v2 in items:
+                n = (s2 - s).days
+                if e2 == e and 80 <= n <= 101 and near(q, s2 - timedelta(days=1)) is None:
+                    q[s2 - timedelta(days=1)] = v - v2
+                    break
     return q, a, derived
 
 
@@ -263,19 +286,37 @@ def calendar_quarter(end):
     return f"{m.year}Q{(m.month - 1) // 3 + 1}"
 
 
+def quarter_index(end):
+    m = end - timedelta(days=45)
+    return m.year * 4 + (m.month - 1) // 3
+
+
 def fiscal_labels(facts, currency):
-    """用最早申報該期間的文件決定財年與季別。"""
+    """回傳函式：期末日 -> (財年, 季)。
+    以最早申報該期間的文件為準，再用前後兩年的多數決，修正 SEC 資料中個別標錯的年度。"""
     first = {}
     for tag in FLOWS["ni"] + FLOWS["rev"] + FLOWS["cfo"]:
         for r in rows_for(facts, tag, currency=currency):
             if not r.get("start") or not r.get("fy") or r.get("form", "").split("/")[0] not in PERIODIC_FORMS:
                 continue
-            e = d(r["end"])
-            if (d(r["filed"]) - e).days > 200:
+            e, fp = d(r["end"]), r.get("fp")
+            if (d(r["filed"]) - e).days > 200 or fp not in ("Q1", "Q2", "Q3", "FY"):
                 continue
             if e not in first or r["filed"] < first[e][0]:
-                first[e] = (r["filed"], r["fy"], r.get("fp"))
-    return {e: (fy, fp) for e, (_, fy, fp) in first.items()}
+                n = 3 if fp == "FY" else int(fp[1]) - 1
+                first[e] = (r["filed"], r["fy"] * 4 + n - quarter_index(e))
+
+    def label(end):
+        votes = {}
+        for window in (730, 10 ** 6):
+            for e, (_, off) in first.items():
+                if abs((e - end).days) <= window:
+                    votes[off] = votes.get(off, 0) + 1
+            if votes:
+                fy, n = divmod(quarter_index(end) + max(votes, key=votes.get), 4)
+                return fy, n + 1
+        return None
+    return label
 
 
 def build_financials(facts):
@@ -284,7 +325,7 @@ def build_financials(facts):
     for key, tags in FLOWS.items():
         fq[key], fa[key] = {}, {}
         for tag in tags:
-            q, a, _ = to_periods(latest_flow(rows_for(facts, tag, currency=cur)))
+            q, a, _ = to_periods(latest_flow(rows_for(facts, tag, currency=cur)), backward=True)
             for src, dst in ((q, fq[key]), (a, fa[key])):
                 for e, v in src.items():
                     if near(dst, e) is None:
@@ -292,7 +333,7 @@ def build_financials(facts):
         fill_q4(fq[key], fa[key])
 
     share_rows = [r for t in SHARES for r in rows_for(facts, t, shares=True)]
-    splits = find_splits(share_rows)
+    splits = find_splits(share_rows, rows_for(facts, EPS[0], per_share=True, currency=cur))
     fq["eps"], fa["eps"], eps_derived = {}, {}, set()
     for tag in EPS:
         rows = rows_for(facts, tag, per_share=True, currency=cur)
@@ -333,13 +374,11 @@ def build_financials(facts):
             if b["liab"] is None and b["liabeq"] is not None and b["totaleq"] is not None:
                 b["liab"] = b["liabeq"] - b["totaleq"]
             fcf = g["cfo"] - g["capex"] if g["cfo"] is not None and g["capex"] is not None else None
-            lab = near(labels, e)
-            if annual:
-                label = f"FY{lab[0]}" if lab else f"{e.year}/{e.month:02d} 止"
-            elif lab and lab[1]:
-                label = f"FY{lab[0]} " + ("Q4" if lab[1] == "FY" else lab[1])
-            else:
+            lab = labels(e)
+            if not lab:
                 label = f"{e.year}/{e.month:02d} 止"
+            else:
+                label = f"FY{lab[0]}" if annual else f"FY{lab[0]} Q{lab[1]}"
             row = {"end": e.isoformat(), "label": label,
                    "cal": str((e - timedelta(days=182)).year) if annual else calendar_quarter(e)}
             for k in ("rev", "gp", "op", "ni", "rd", "cfo", "capex"):
@@ -376,7 +415,7 @@ def collect_filings(sub, http=None):
 
 def doc_url(cik, r):
     acc = r["accessionNumber"].replace("-", "")
-    return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/{r['primaryDocument']}"
+    return f"https://www.sec.gov/Archives/edgar/data/{int(r.get("cik") or cik)}/{acc}/{r['primaryDocument']}"
 
 
 def is_release(r):
@@ -455,6 +494,16 @@ def industry_name(sic, desc):
 
 
 # ---------- 主流程 ----------
+def merge_facts(new, old):
+    """把舊編號的財務數據併入新編號。"""
+    for tax, tags in old.items():
+        for tag, body in tags.items():
+            units = new.setdefault(tax, {}).setdefault(tag, {}).setdefault("units", {})
+            for u, rows in body.get("units", {}).items():
+                units[u] = rows + units.get(u, [])
+    return new
+
+
 def build_company(w, cik, http, today):
     c10 = f"{cik:010d}"
     sub = http.json(f"https://data.sec.gov/submissions/CIK{c10}.json")
@@ -463,8 +512,14 @@ def build_company(w, cik, http, today):
         facts = http.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{c10}.json").get("facts", {})
     except urllib.error.HTTPError:
         facts, note = {}, "SEC 尚無這家公司的結構化財務數據，只列出申報文件。"
-    fin = build_financials(facts)
     filings = collect_filings(sub, http)
+    for old in PREDECESSORS.get(cik, []):
+        o10 = f"{old:010d}"
+        merge_facts(facts, http.json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{o10}.json").get("facts", {}))
+        seen = {r["accessionNumber"] for r in filings}
+        old_sub = http.json(f"https://data.sec.gov/submissions/CIK{o10}.json")
+        filings += [{**r, "cik": old} for r in collect_filings(old_sub, http) if r["accessionNumber"] not in seen]
+    fin = build_financials(facts)
     ann, nxt = estimate_next(announcements(filings, cik), filings, cik, today)
     filings.sort(key=lambda r: r["filingDate"], reverse=True)
     name = sub.get("name", w["ticker"])
