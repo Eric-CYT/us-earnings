@@ -21,3 +21,4 @@ AMD   | 超微 | 半導體
 PLTR | Palantir
 ORCL | 甲骨文
 FIGR | FIGURE AI
+CRWV
